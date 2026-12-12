@@ -694,6 +694,177 @@ function fb_post_scheduler_delete_scheduled_ajax() {
 add_action('wp_ajax_fb_post_scheduler_delete_scheduled', 'fb_post_scheduler_delete_scheduled_ajax');
 
 /**
+ * Et søgeresultat til «skift indlæg» på et planlagt opslag.
+ *
+ * @param WP_Post $post Indlægget.
+ * @return array{id: int, title: string, type: string, status: string}
+ */
+function fb_post_scheduler_format_reassign_target(WP_Post $post): array {
+    $type_object = get_post_type_object($post->post_type);
+    $status_object = get_post_status_object($post->post_status);
+    $title = $post->post_title !== '' ? $post->post_title : __('(uden titel)', 'fb-post-scheduler');
+
+    return array(
+        'id' => (int) $post->ID,
+        'title' => wp_strip_all_tags($title),
+        'type' => ($type_object && !empty($type_object->labels->singular_name))
+            ? $type_object->labels->singular_name
+            : $post->post_type,
+        'status' => ($status_object && !empty($status_object->label))
+            ? $status_object->label
+            : $post->post_status,
+    );
+}
+
+/**
+ * Søg offentlige indlæg, et planlagt opslag kan knyttes til.
+ *
+ * @param string $term       Titel eller post-ID.
+ * @param int    $exclude_id Indlægget opslaget ligger på nu.
+ * @return array<int, array{id: int, title: string, type: string, status: string}>
+ */
+function fb_post_scheduler_search_reassign_targets(string $term, int $exclude_id): array {
+    $term = trim($term);
+    if ($term === '') {
+        return array();
+    }
+
+    $post_types = get_post_types(array('public' => true), 'names');
+    unset($post_types['attachment']);
+    $post_types = array_values($post_types);
+    $statuses = array('publish', 'future', 'draft', 'pending', 'private');
+    $results = array();
+    $seen = array();
+
+    $add = function (WP_Post $post) use (&$results, &$seen, $exclude_id, $post_types, $statuses): void {
+        if ((int) $post->ID === $exclude_id || isset($seen[$post->ID])) {
+            return;
+        }
+        if (!in_array($post->post_type, $post_types, true) || !in_array($post->post_status, $statuses, true)) {
+            return;
+        }
+        if (!current_user_can('read_post', $post->ID)) {
+            return;
+        }
+
+        $seen[$post->ID] = true;
+        $results[] = fb_post_scheduler_format_reassign_target($post);
+    };
+
+    if (ctype_digit($term)) {
+        $by_id = get_post((int) $term);
+        if ($by_id instanceof WP_Post) {
+            $add($by_id);
+        }
+    }
+
+    $query = new WP_Query(array(
+        'post_type' => $post_types,
+        'post_status' => $statuses,
+        's' => $term,
+        'posts_per_page' => 12,
+        'post__not_in' => $exclude_id ? array($exclude_id) : array(),
+        'orderby' => 'relevance',
+        'no_found_rows' => true,
+        'suppress_filters' => true,
+    ));
+
+    foreach ($query->posts as $post) {
+        if ($post instanceof WP_Post) {
+            $add($post);
+        }
+        if (count($results) >= 12) {
+            break;
+        }
+    }
+
+    return $results;
+}
+
+/**
+ * AJAX: søg indlæg, et planlagt opslag kan flyttes til.
+ */
+function fb_post_scheduler_search_posts_ajax() {
+    if (!isset($_POST['nonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['nonce'])), 'fb_post_scheduler_nonce')) {
+        wp_send_json_error(array(
+            'message' => __('Ugyldig sikkerhedsnøgle', 'fb-post-scheduler'),
+        ));
+    }
+
+    if (!current_user_can('edit_posts')) {
+        wp_send_json_error(array(
+            'message' => __('Utilstrækkelige rettigheder', 'fb-post-scheduler'),
+        ));
+    }
+
+    $term = isset($_POST['term']) ? sanitize_text_field(wp_unslash($_POST['term'])) : '';
+    $exclude_id = isset($_POST['exclude_id']) ? absint($_POST['exclude_id']) : 0;
+
+    if ($term !== '' && !ctype_digit($term) && mb_strlen($term) < 2) {
+        wp_send_json_success(array(
+            'posts' => array(),
+            'message' => __('Skriv mindst to tegn, eller et post-ID.', 'fb-post-scheduler'),
+        ));
+    }
+
+    $posts = fb_post_scheduler_search_reassign_targets($term, $exclude_id);
+
+    wp_send_json_success(array(
+        'posts' => $posts,
+        'message' => $posts === array() ? __('Ingen indlæg fundet.', 'fb-post-scheduler') : '',
+    ));
+}
+add_action('wp_ajax_fb_post_scheduler_search_posts', 'fb_post_scheduler_search_posts_ajax');
+
+/**
+ * AJAX: knyt et planlagt opslag til et andet indlæg.
+ */
+function fb_post_scheduler_reassign_scheduled_ajax() {
+    if (!isset($_POST['nonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['nonce'])), 'fb_post_scheduler_nonce')) {
+        wp_send_json_error(array(
+            'message' => __('Ugyldig sikkerhedsnøgle', 'fb-post-scheduler'),
+        ));
+    }
+
+    if (!current_user_can('edit_posts')) {
+        wp_send_json_error(array(
+            'message' => __('Utilstrækkelige rettigheder', 'fb-post-scheduler'),
+        ));
+    }
+
+    $scheduled_id = isset($_POST['scheduled_id']) ? absint($_POST['scheduled_id']) : 0;
+    $target_post_id = isset($_POST['target_post_id']) ? absint($_POST['target_post_id']) : 0;
+    $result = fb_post_scheduler_reassign_scheduled_post($scheduled_id, $target_post_id);
+
+    if (is_wp_error($result)) {
+        wp_send_json_error(array(
+            'message' => $result->get_error_message(),
+        ));
+    }
+
+    $title = $result['title'] !== '' ? $result['title'] : __('(uden titel)', 'fb-post-scheduler');
+    $message = sprintf(
+        /* translators: %s: title of the post the scheduled Facebook post was moved to */
+        __('Opslaget er flyttet til «%s».', 'fb-post-scheduler'),
+        wp_strip_all_tags($title)
+    );
+
+    if (!empty($result['post_type_added'])) {
+        $message .= ' ' . sprintf(
+            /* translators: %s: singular post type label */
+            __('%s er slået til under Post Types, så opslaget stadig bliver sendt.', 'fb-post-scheduler'),
+            $result['added_type_label']
+        );
+    }
+
+    $result['message'] = $message;
+    $result['title'] = wp_strip_all_tags($title);
+
+    wp_send_json_success($result);
+}
+add_action('wp_ajax_fb_post_scheduler_reassign_scheduled', 'fb_post_scheduler_reassign_scheduled_ajax');
+
+/**
  * AJAX-handler til at teste Facebook API forbindelse
  */
 function fb_post_scheduler_test_api_connection_ajax() {

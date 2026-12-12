@@ -223,6 +223,7 @@
             var postIndex = button.data('index');
             var scheduledId = button.data('scheduled-id');
             var row = button.closest('tr');
+            var reassignRow = row.next('.fb-reassign-row');
             
             if (!confirm('Er du sikker på, at du vil slette dette planlagte opslag?')) {
                 return;
@@ -244,12 +245,11 @@
                 success: function(response) {
                     if (response.success) {
                         // Fjern rækken fra tabellen
-                        row.fadeOut(300, function() {
-                            $(this).remove();
-                            
-                            // Hvis der ikke er flere rækker, vis "ingen opslag" besked
+                        row.add(reassignRow).fadeOut(300).promise().done(function() {
+                            row.add(reassignRow).remove();
+
                             var tbody = $('#scheduled-posts-table tbody');
-                            if (tbody.find('tr').length === 0) {
+                            if (tbody.find('tr').not('.fb-reassign-row').length === 0) {
                                 tbody.html('<tr><td colspan="6">Ingen planlagte opslag fundet.</td></tr>');
                             }
                         });
@@ -272,6 +272,157 @@
                     button.prop('disabled', false).text('Slet');
                     showNotice('Der opstod en netværksfejl', 'error');
                 }
+            });
+        });
+
+        $(document).on('click', '.fb-reassign-toggle', function() {
+            var button = $(this);
+            var panel = $('#' + button.attr('aria-controls'));
+            var open = button.attr('aria-expanded') === 'true';
+
+            $('.fb-reassign-toggle').attr('aria-expanded', 'false');
+            $('.fb-reassign-row').attr('hidden', 'hidden');
+
+            if (!open) {
+                button.attr('aria-expanded', 'true');
+                panel.removeAttr('hidden');
+                panel.find('.fb-reassign-search').trigger('focus');
+            }
+        });
+
+        $(document).on('keydown', '.fb-reassign-search', function(e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+            }
+        });
+
+        $(document).on('input', '.fb-reassign-search', function() {
+            var input = $(this);
+            var panel = input.closest('.fb-reassign-panel');
+            var term = $.trim(input.val());
+            var serial = (input.data('searchSerial') || 0) + 1;
+            input.data('searchSerial', serial);
+
+            window.clearTimeout(input.data('searchTimer'));
+
+            if (term === '') {
+                panel.find('.fb-reassign-status').text('');
+                panel.find('.fb-reassign-results').attr('hidden', 'hidden').empty();
+                return;
+            }
+
+            if (!/^\d+$/.test(term) && term.length < 2) {
+                panel.find('.fb-reassign-status').text(fbPostScheduler.reassignShort);
+                panel.find('.fb-reassign-results').attr('hidden', 'hidden').empty();
+                return;
+            }
+
+            input.data('searchTimer', window.setTimeout(function() {
+                panel.find('.fb-reassign-status').text(fbPostScheduler.reassignSearching);
+
+                $.ajax({
+                    url: fbPostScheduler.ajaxUrl,
+                    type: 'POST',
+                    data: {
+                        action: 'fb_post_scheduler_search_posts',
+                        nonce: fbPostScheduler.nonce,
+                        term: term,
+                        exclude_id: input.attr('data-exclude-id')
+                    }
+                }).done(function(response) {
+                    if (input.data('searchSerial') !== serial) {
+                        return;
+                    }
+
+                    var list = panel.find('.fb-reassign-results').empty();
+                    var posts = response.success && response.data && response.data.posts ? response.data.posts : [];
+
+                    if (!posts.length) {
+                        list.attr('hidden', 'hidden');
+                        panel.find('.fb-reassign-status').text(
+                            (response.data && response.data.message) || fbPostScheduler.reassignNone
+                        );
+                        return;
+                    }
+
+                    posts.forEach(function(item) {
+                        var result = $('<button>', {
+                            type: 'button',
+                            'class': 'fb-reassign-result',
+                            'data-id': item.id
+                        });
+                        result.append($('<strong>').text(item.title));
+                        result.append($('<span>', { 'class': 'fb-reassign-result__meta' }).text(
+                            item.type + ' · #' + item.id + ' · ' + item.status
+                        ));
+                        list.append($('<li>').append(result));
+                    });
+
+                    panel.find('.fb-reassign-status').text('');
+                    list.removeAttr('hidden');
+                }).fail(function() {
+                    if (input.data('searchSerial') !== serial) {
+                        return;
+                    }
+                    panel.find('.fb-reassign-results').attr('hidden', 'hidden').empty();
+                    panel.find('.fb-reassign-status').text(fbPostScheduler.ajaxError);
+                });
+            }, 250));
+        });
+
+        $(document).on('click', '.fb-reassign-result', function() {
+            var result = $(this);
+            var panel = result.closest('.fb-reassign-panel');
+            var input = panel.find('.fb-reassign-search');
+            var row = panel.closest('tr').prev('tr');
+            var title = result.find('strong').text();
+            var targetId = result.attr('data-id');
+            var confirmText = (fbPostScheduler.reassignConfirm || '')
+                .replace('__TITLE__', title)
+                .replace('__ID__', targetId);
+
+            if (!window.confirm(confirmText)) {
+                return;
+            }
+
+            input.prop('disabled', true);
+            panel.find('.fb-reassign-status').text('');
+
+            $.ajax({
+                url: fbPostScheduler.ajaxUrl,
+                type: 'POST',
+                data: {
+                    action: 'fb_post_scheduler_reassign_scheduled',
+                    nonce: fbPostScheduler.nonce,
+                    scheduled_id: input.attr('data-scheduled-id'),
+                    target_post_id: targetId
+                }
+            }).done(function(response) {
+                input.prop('disabled', false);
+
+                if (!response.success || !response.data) {
+                    var errorMessage = response.data && response.data.message
+                        ? response.data.message
+                        : fbPostScheduler.reassignError;
+                    panel.find('.fb-reassign-status').text(errorMessage);
+                    return;
+                }
+
+                var data = response.data;
+                row.children('td').eq(0).find('a').attr('href', data.edit_url).text(data.title);
+                row.children('td').eq(1).text(data.type_label);
+                row.find('a.button').attr('href', data.edit_url);
+                row.find('.fb-delete-scheduled-post')
+                    .data('post-id', data.post_id)
+                    .data('index', data.post_index);
+                input.attr('data-exclude-id', data.post_id).val('');
+                panel.find('.fb-reassign-results').attr('hidden', 'hidden').empty();
+                panel.closest('tr').attr('hidden', 'hidden');
+                row.find('.fb-reassign-toggle').attr('aria-expanded', 'false');
+                showNotice(data.message, 'success');
+            }).fail(function() {
+                input.prop('disabled', false);
+                panel.find('.fb-reassign-status').text(fbPostScheduler.ajaxError);
             });
         });
 
