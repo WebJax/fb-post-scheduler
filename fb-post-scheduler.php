@@ -3,7 +3,7 @@
  * Plugin Name: Facebook Post Scheduler
  * Plugin URI: https://jaxweb.dk/fb-post-scheduler
  * Description: Planlæg og administrer Facebook-opslag direkte fra WordPress med automatisk link til indholdet, AI-tekst generering, og avanceret administration
- * Version: 1.3.0
+ * Version: 1.3.1
  * Author: Jacob Thygesen
  * Author URI: https://jaxweb.dk
  * License: GPL2
@@ -20,7 +20,7 @@ if (!defined('ABSPATH')) {
 // Definér konstanter
 define('FB_POST_SCHEDULER_PATH', plugin_dir_path(__FILE__));
 define('FB_POST_SCHEDULER_URL', plugin_dir_url(__FILE__));
-define('FB_POST_SCHEDULER_VERSION', '1.3.0');
+define('FB_POST_SCHEDULER_VERSION', '1.3.1');
 
 // Inkluder nødvendige filer
 require_once FB_POST_SCHEDULER_PATH . 'includes/ajax-handlers.php';
@@ -424,9 +424,20 @@ class FB_Post_Scheduler {
                                         echo wp_trim_words($post->message, 10);
                                         ?>
                                     </td>
-                                    <td>
+                                    <td class="fb-scheduled-actions">
                                         <a href="<?php echo admin_url('post.php?post=' . $post->post_id . '&action=edit'); ?>" class="button"><?php _e('Rediger', 'fb-post-scheduler'); ?></a>
+                                        <button type="button" class="button fb-reassign-toggle" aria-expanded="false" aria-controls="fb-reassign-<?php echo (int) $post->id; ?>"><?php _e('Skift indlæg', 'fb-post-scheduler'); ?></button>
                                         <button type="button" class="button button-link-delete fb-delete-scheduled-post" data-post-id="<?php echo $post->post_id; ?>" data-index="<?php echo $post->post_index; ?>" data-scheduled-id="<?php echo $post->id; ?>"><?php _e('Slet', 'fb-post-scheduler'); ?></button>
+                                    </td>
+                                </tr>
+                                <tr class="fb-reassign-row" id="fb-reassign-<?php echo (int) $post->id; ?>" hidden>
+                                    <td colspan="6">
+                                        <div class="fb-reassign-panel">
+                                            <label for="fb-reassign-search-<?php echo (int) $post->id; ?>"><?php _e('Søg det indlæg, opslaget skal knyttes til', 'fb-post-scheduler'); ?></label>
+                                            <input type="search" id="fb-reassign-search-<?php echo (int) $post->id; ?>" class="fb-reassign-search" placeholder="<?php esc_attr_e('Titel eller post-ID', 'fb-post-scheduler'); ?>" data-exclude-id="<?php echo (int) $post->post_id; ?>" data-scheduled-id="<?php echo (int) $post->id; ?>" autocomplete="off">
+                                            <p class="fb-reassign-status" aria-live="polite"></p>
+                                            <ul class="fb-reassign-results" role="listbox" hidden></ul>
+                                        </div>
                                     </td>
                                 </tr>
                             <?php endforeach; ?>
@@ -1653,6 +1664,11 @@ class FB_Post_Scheduler {
                     'bulkDeleteConfirm' => __('Slet de valgte opslag? Handlingen kan ikke fortrydes.', 'fb-post-scheduler'),
                     'bulkDeleteNone' => __('Vælg mindst ét opslag.', 'fb-post-scheduler'),
                     'bulkDeleteNoAction' => __('Vælg en massehandling.', 'fb-post-scheduler'),
+                    'reassignSearching' => __('Søger indlæg…', 'fb-post-scheduler'),
+                    'reassignNone' => __('Ingen indlæg fundet.', 'fb-post-scheduler'),
+                    'reassignShort' => __('Skriv mindst to tegn, eller et post-ID.', 'fb-post-scheduler'),
+                    'reassignConfirm' => __('Flyt opslaget til «__TITLE__» (#__ID__)? Facebook-linket peger derefter på det indlæg.', 'fb-post-scheduler'),
+                    'reassignError' => __('Opslaget kunne ikke flyttes.', 'fb-post-scheduler'),
                 )
             );
 

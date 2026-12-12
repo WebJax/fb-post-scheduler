@@ -713,3 +713,281 @@ function fb_post_scheduler_delete_unposted_scheduled_posts($post_id) {
         'posted'
     ));
 }
+
+/**
+ * Ledigt opslagsindeks på et indlæg. Beholder det nuværende indeks, når det er ledigt.
+ *
+ * @param int $post_id   Indlægget opslaget flyttes til.
+ * @param int $preferred Indeks på det oprindelige indlæg.
+ */
+function fb_post_scheduler_next_reassign_index(int $post_id, int $preferred): int {
+    $meta = get_post_meta($post_id, '_fb_posts', true);
+    $meta_blocks = is_array($meta)
+        && isset($meta[$preferred])
+        && !fb_post_scheduler_editor_slot_is_placeholder($meta[$preferred]);
+
+    if (!fb_post_scheduler_post_index_is_taken($post_id, $preferred) && !$meta_blocks) {
+        return $preferred;
+    }
+
+    return fb_post_scheduler_allocate_post_index($post_id);
+}
+
+/**
+ * Meta uden rigtige opslag kan erstattes, så en tom standardrække ikke bliver hængende.
+ *
+ * @param mixed $fb_posts
+ * @return array<int, mixed>
+ */
+function fb_post_scheduler_real_post_slots($fb_posts): array {
+    if (!is_array($fb_posts) || fb_post_scheduler_editor_posts_are_placeholders($fb_posts)) {
+        return array();
+    }
+
+    foreach ($fb_posts as $key => $slot) {
+        if (fb_post_scheduler_editor_slot_is_placeholder($slot)) {
+            unset($fb_posts[$key]);
+        }
+    }
+
+    return $fb_posts;
+}
+
+/**
+ * Om indlægget stadig har et opslag, cron skal køre.
+ *
+ * @param int $post_id WordPress-indlægget.
+ */
+function fb_post_scheduler_post_has_active_schedule(int $post_id): bool {
+    global $wpdb;
+    $table_name = fb_post_scheduler_get_table_name();
+    $active_rows = (int) $wpdb->get_var($wpdb->prepare(
+        "SELECT COUNT(*) FROM {$table_name} WHERE post_id = %d AND status IN (%s, %s, %s)",
+        $post_id,
+        'scheduled',
+        'posting',
+        'error'
+    ));
+
+    if ($active_rows > 0) {
+        return true;
+    }
+
+    $fb_posts = get_post_meta($post_id, '_fb_posts', true);
+    if (!is_array($fb_posts)) {
+        return false;
+    }
+
+    foreach ($fb_posts as $slot) {
+        if (!is_array($slot) || empty($slot['enabled'])) {
+            continue;
+        }
+        if (!isset($slot['status']) || $slot['status'] !== 'posted') {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Sørg for at cron og meta-boksen også gælder den post type, opslaget flyttes til.
+ *
+ * @param string $post_type Post type-navn.
+ * @return bool Om typen blev tilføjet nu.
+ */
+function fb_post_scheduler_ensure_post_type_enabled(string $post_type): bool {
+    if ($post_type === '' || in_array($post_type, array('attachment', 'revision'), true)) {
+        return false;
+    }
+
+    $selected = get_option('fb_post_scheduler_post_types', array());
+    if (!is_array($selected)) {
+        $selected = array();
+    }
+
+    if (in_array($post_type, $selected, true)) {
+        return false;
+    }
+
+    $selected[] = $post_type;
+    update_option('fb_post_scheduler_post_types', array_values($selected));
+
+    return true;
+}
+
+/**
+ * Flyt ét planlagt opslag til et andet WordPress-indlæg.
+ *
+ * @param int $scheduled_id    Række-id i fb_scheduled_posts.
+ * @param int $target_post_id  Indlægget opslaget skal knyttes til.
+ * @return array<string, mixed>|WP_Error
+ */
+function fb_post_scheduler_reassign_scheduled_post(int $scheduled_id, int $target_post_id) {
+    global $wpdb;
+
+    $scheduled_id = absint($scheduled_id);
+    $target_post_id = absint($target_post_id);
+    $target = get_post($target_post_id);
+
+    if (!$scheduled_id || !$target instanceof WP_Post) {
+        return new WP_Error(
+            'fb_reassign_missing',
+            __('Vælg et indlæg, opslaget skal flyttes til.', 'fb-post-scheduler')
+        );
+    }
+
+    if (!current_user_can('edit_post', $target_post_id)) {
+        return new WP_Error(
+            'fb_reassign_cap',
+            __('Du kan ikke redigere det valgte indlæg.', 'fb-post-scheduler')
+        );
+    }
+
+    if (in_array($target->post_type, array('attachment', 'revision'), true) || $target->post_status === 'trash') {
+        return new WP_Error(
+            'fb_reassign_target',
+            __('Opslaget kan ikke knyttes til det valgte indlæg.', 'fb-post-scheduler')
+        );
+    }
+
+    $table_name = fb_post_scheduler_get_table_name();
+    $row = $wpdb->get_row($wpdb->prepare(
+        "SELECT * FROM {$table_name} WHERE id = %d",
+        $scheduled_id
+    ));
+
+    if (!$row) {
+        return new WP_Error(
+            'fb_reassign_missing',
+            __('Det planlagte opslag blev ikke fundet.', 'fb-post-scheduler')
+        );
+    }
+
+    if (!in_array($row->status, array('scheduled', 'error'), true)) {
+        return new WP_Error(
+            'fb_reassign_status',
+            __('Opslaget er allerede sendt og kan ikke flyttes.', 'fb-post-scheduler')
+        );
+    }
+
+    $from_post_id = (int) $row->post_id;
+    $from_index = (int) $row->post_index;
+
+    if ($from_post_id === $target_post_id) {
+        return new WP_Error(
+            'fb_reassign_same',
+            __('Opslaget er allerede knyttet til det indlæg.', 'fb-post-scheduler')
+        );
+    }
+
+    if ($from_post_id && get_post($from_post_id) && !current_user_can('edit_post', $from_post_id)) {
+        return new WP_Error(
+            'fb_reassign_cap',
+            __('Du kan ikke redigere indlægget, opslaget ligger på nu.', 'fb-post-scheduler')
+        );
+    }
+
+    $source_posts = get_post_meta($from_post_id, '_fb_posts', true);
+    if (is_array($source_posts) && isset($source_posts[$from_index]) && is_array($source_posts[$from_index])) {
+        $slot = $source_posts[$from_index];
+    } else {
+        $slot = fb_post_scheduler_editor_post_from_row($row);
+    }
+
+    $new_index = fb_post_scheduler_next_reassign_index($target_post_id, $from_index);
+    $target_posts = fb_post_scheduler_real_post_slots(get_post_meta($target_post_id, '_fb_posts', true));
+    $target_posts[$new_index] = $slot;
+    ksort($target_posts);
+
+    $target_before = get_post_meta($target_post_id, '_fb_posts', true);
+    update_post_meta($target_post_id, '_fb_posts', $target_posts);
+
+    $updated = $wpdb->update(
+        $table_name,
+        array(
+            'post_id' => $target_post_id,
+            'post_index' => $new_index,
+            'post_title' => get_the_title($target_post_id),
+        ),
+        array('id' => $scheduled_id),
+        array('%d', '%d', '%s'),
+        array('%d')
+    );
+
+    if ($updated === false) {
+        if (is_array($target_before) && $target_before !== array()) {
+            update_post_meta($target_post_id, '_fb_posts', $target_before);
+        } else {
+            delete_post_meta($target_post_id, '_fb_posts');
+        }
+
+        return new WP_Error(
+            'fb_reassign_db',
+            __('Opslaget kunne ikke flyttes. Prøv igen.', 'fb-post-scheduler')
+        );
+    }
+
+    if (is_array($source_posts) && isset($source_posts[$from_index])) {
+        unset($source_posts[$from_index]);
+        $source_posts = fb_post_scheduler_real_post_slots($source_posts);
+        if ($source_posts === array()) {
+            delete_post_meta($from_post_id, '_fb_posts');
+        } else {
+            update_post_meta($from_post_id, '_fb_posts', $source_posts);
+        }
+    }
+
+    $source_times = get_post_meta($from_post_id, '_fb_scheduled_times', true);
+    $moved_time = is_array($source_times) && array_key_exists($from_index, $source_times)
+        ? $source_times[$from_index]
+        : (isset($slot['date']) ? $slot['date'] : $row->scheduled_time);
+
+    if (is_array($source_times) && array_key_exists($from_index, $source_times)) {
+        unset($source_times[$from_index]);
+        if ($source_times === array()) {
+            delete_post_meta($from_post_id, '_fb_scheduled_times');
+        } else {
+            update_post_meta($from_post_id, '_fb_scheduled_times', $source_times);
+        }
+    }
+
+    if ($moved_time) {
+        $target_times = get_post_meta($target_post_id, '_fb_scheduled_times', true);
+        if (!is_array($target_times)) {
+            $target_times = array();
+        }
+        $target_times[$new_index] = $moved_time;
+        update_post_meta($target_post_id, '_fb_scheduled_times', $target_times);
+    }
+
+    if (!empty($slot['enabled']) && (!isset($slot['status']) || $slot['status'] !== 'posted')) {
+        update_post_meta($target_post_id, '_fb_post_enabled', '1');
+    }
+
+    if ($from_post_id && !fb_post_scheduler_post_has_active_schedule($from_post_id)) {
+        delete_post_meta($from_post_id, '_fb_post_enabled');
+    }
+
+    $post_type_added = fb_post_scheduler_ensure_post_type_enabled($target->post_type);
+    fb_post_scheduler_log(
+        'Flyttede planlagt opslag #' . $scheduled_id . ' fra post ' . $from_post_id . ' til post ' . $target_post_id,
+        $target_post_id
+    );
+
+    $type_object = get_post_type_object($target->post_type);
+    $type_label = ($type_object && !empty($type_object->labels->singular_name))
+        ? $type_object->labels->singular_name
+        : $target->post_type;
+
+    return array(
+        'scheduled_id' => $scheduled_id,
+        'post_id' => $target_post_id,
+        'post_index' => $new_index,
+        'title' => get_the_title($target_post_id),
+        'edit_url' => get_edit_post_link($target_post_id, 'raw') ?: admin_url('post.php?post=' . $target_post_id . '&action=edit'),
+        'type_label' => fb_post_scheduler_get_linked_post_type_label($target_post_id),
+        'post_type_added' => $post_type_added,
+        'added_type_label' => $type_label,
+    );
+}
